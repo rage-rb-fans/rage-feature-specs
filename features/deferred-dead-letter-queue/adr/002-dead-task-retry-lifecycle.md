@@ -70,9 +70,9 @@ One decode preserves Marshal-supported shared references and cycles within and a
 
 Live retry permits the same nested mutations as ordinary pending-WAL recovery. Ordinary Marshal behavior still applies, including custom deserialization behavior that can return frozen objects. Marshal or accessor failures use the dedicated context-deserialization error with the task ID and original cause. The dead record remains intact. No new context shape or extracted-value type validation is introduced.
 
-### Deferred pending-WAL repairs
+### Pending-WAL limitations
 
-[Task 07](../tasks/07-recoverable-pending-wal-appends.md) was rejected on 2026-12-01. Task 05 adds only the explicit active-WAL and directory synchronization required by retry. It does not change tail repair, short-write handling, rotation, recovery copying, source cleanup, or timer-failure policy. Existing WAL defects can still affect crash recovery after the dead record is removed. This is an accepted scope limitation, not an unresolved implementation gate.
+[Task 07](../tasks/07-recoverable-pending-wal-appends.md) proposed repairs for existing pending-WAL defects. The Rage maintainer rejected it on 2026-12-01. Task 05 adds only the explicit active-WAL and directory synchronization required by retry. It does not change tail repair, short-write handling, rotation, recovery copying, source cleanup, or timer-failure policy. Existing WAL defects can still affect crash recovery after the dead record is removed. This is an accepted scope limitation, not an unresolved implementation gate.
 
 `Queue#schedule` first checks `Iodine.running?` and performs no scheduling work when false. When enqueue reaches the queue outside Iodine, retry writes and synchronizes pending work without scheduling it. Retry emits the restart-required warning after normal enqueue and optional flush, including silent suppression. Periodic orphan-WAL adoption belongs to a future feature.
 

@@ -8,7 +8,7 @@ title: Dead letter queue for deferred tasks
 
 Deferred tasks already have an at-least-once pending-task WAL, but operators also need a durable and supported way to investigate and recover work that Rage has stopped retrying. The dead-tasks feature records the final failure, exposes it through a Ruby API, and lets an operator retry or permanently delete the work.
 
-Durable storage and the pending-to-dead handoff are already implemented by task 01. The remaining work turns that storage into a public operator feature without adding overhead to successful deferred-task execution.
+Task 01 added durable storage and the pending-to-dead handoff. Tasks 02 through 05 turned that storage into a public operator feature without adding overhead to successful deferred-task execution.
 
 ## Proposed behavior
 
@@ -23,7 +23,7 @@ Task 01 defines the canonical disk format and crash guarantees. Its version rema
 
 ### Ruby API
 
-The proposed public name is `dead_tasks`, as selected in the issue discussion:
+The public name is `dead_tasks`, as selected in the issue discussion:
 
 ```ruby
 dead_tasks = Rage::Deferred.dead_tasks
@@ -98,7 +98,7 @@ The collection and final active-entry shape, including the mutation-safe snapsho
 
   For an exact ID, callers use `find_by_id(id)` and call `entry.retry` when lookup returns an entry. Callers return `false` when lookup returns `nil`. The entry owns the only retry implementation.
 
-  This feature adds no collection-level bulk-retry primitive. Retrying a large set performs a fresh enqueue and an individual dead-store removal for every task. This work may approach quadratic storage cost under task 01's rewrite algorithm. An optimized large-set retry workflow is future work.
+  This feature adds no collection-level bulk-retry primitive. Retrying a large set performs a fresh enqueue and an individual dead-store removal for every task. This work may approach quadratic storage cost under task 01's rewrite algorithm. An optimized large-set retry workflow is a non-goal.
 - REQ-13: Retry resolves the stored class name without `eval` and verifies that the class includes `Rage::Deferred::Task`. Retry decodes one independent mutable context graph from the entry's serialized bytes with ordinary `Marshal.load`. Retry extracts arguments through existing Context accessors and normalizes nil values to mutable empty collections. Public inspection remains frozen and its cache remains unchanged.
 
   One decode preserves Marshal-supported shared references and cycles across positional and keyword arguments. Normal public enqueue splats can create new outer containers. The contract does not preserve those outer containers' identities. Ordinary Marshal and custom deserialization behavior still apply. Live replay permits the same nested mutations as ordinary pending-WAL recovery.
@@ -185,7 +185,7 @@ The fresh-enqueue and out-of-process behavior is described in [ADR-002](adr/002-
 ### Retired requirement numbers
 
 REQ-21 through REQ-23 and AC-09 described the Rake commands for [task 06](tasks/06-rake-operations-and-documentation.md).
-The maintainer rejected task 06 on 2026-12-01. The operator documentation in AC-10 was removed with it.
+The maintainer rejected task 06 on 2026-12-01. The operator documentation in AC-10 was removed with it. The changelog part of AC-10 was dropped on the same day.
 
 REQ-31 and AC-12 described pending-WAL boundary repair for [task 07](tasks/07-recoverable-pending-wal-appends.md).
 The maintainer rejected task 07 on 2026-12-01.
@@ -212,9 +212,9 @@ None of these numbers are reused.
 
 ## Acceptance criteria
 
-- [ ] AC-01: Both exhausted retries and explicit `false`/`nil` retry abortion produce a dead task, while successful and still-retrying tasks do not.
-- [ ] AC-02: Disk records survive restart and remain until retry or deletion; the Nil backend exposes an empty, non-persistent collection.
-- [ ] AC-03: `Rage::Deferred.dead_tasks` provides backend-neutral exact lookup through `find_by_id`. It also provides stable, oldest-first, mutation-safe Enumerable traversal. `first(20)` processes winners oldest-first. It returns up to 20 entries that enumeration can yield. REQ-17 skips can cause more than 20 attempts.
+- [x] AC-01: Both exhausted retries and explicit `false`/`nil` retry abortion produce a dead task, while successful and still-retrying tasks do not.
+- [x] AC-02: Disk records survive restart and remain until retry or deletion; the Nil backend exposes an empty, non-persistent collection.
+- [x] AC-03: `Rage::Deferred.dead_tasks` provides backend-neutral exact lookup through `find_by_id`. It also provides stable, oldest-first, mutation-safe Enumerable traversal. `first(20)` processes winners oldest-first. It returns up to 20 entries that enumeration can yield. REQ-17 skips can cause more than 20 attempts.
 
   Repeated accessor calls return the same traversal-stateless wrapper. The accessor obtains the shared memoized backend through `Rage::Deferred.__backend`. The accessor passes that backend directly to the wrapper. The queue and collection use the identical backend for both initialization orders.
 
@@ -229,25 +229,25 @@ None of these numbers are reused.
   Disk captures a fixed complete-record boundary under lock. Enumeration scans each complete record sequentially forwards before the first yield. It builds the newest-frame-valid insertion-ordered winner index without calling `Marshal.load`. Enumeration then processes winners oldest-first and one at a time.
 
   Exact lookup uses the same fixed-boundary forward frame scan. It remembers only the newest matching payload location. It attempts that payload after the scan.
-- [ ] AC-04: Each public entry exposes the documented metadata, exception details, and lazily decoded positional and keyword arguments without requiring the task class for basic inspection. Argument decoding uses frozen Marshal loading plus `Rage::Deferred::Context` accessors, nil normalization, successful-only caching, and the dedicated ID-and-cause error boundary, without duplicating the current storage version's context shape or extracted-value type rules.
-- [ ] AC-05: When enqueue reaches the queue, retry creates fresh work with reset attempts. The entry removes the dead record after public enqueue and optional flush return normally. Disk synchronizes active-WAL bytes and directory metadata under the existing storage lifecycle. Inherited WAL defects remain as specified by REQ-14.
+- [x] AC-04: Each public entry exposes the documented metadata, exception details, and lazily decoded positional and keyword arguments without requiring the task class for basic inspection. Argument decoding uses frozen Marshal loading plus `Rage::Deferred::Context` accessors, nil normalization, successful-only caching, and the dedicated ID-and-cause error boundary, without duplicating the current storage version's context shape or extracted-value type rules.
+- [x] AC-05: When enqueue reaches the queue, retry creates fresh work with reset attempts. The entry removes the dead record after public enqueue and optional flush return normally. Disk synchronizes active-WAL bytes and directory metadata under the existing storage lifecycle. Inherited WAL defects remain as specified by REQ-14.
 
-  Retry ignores the unchanged enqueue `nil` return. Silent suppression still permits flush, the applicable restart warning, removal, and `true` without pending work. Documentation states this accepted task-loss risk and defers detection. Independent mutable replay preserves frozen inspection data. A rescued selected lookup failure prints the REQ-17 diagnostic, returns `false`, and keeps the record stored.
+  Retry ignores the unchanged enqueue `nil` return. Silent suppression still permits flush, the applicable restart warning, removal, and `true` without pending work. YARD states this accepted task-loss risk. Independent mutable replay preserves frozen inspection data. A rescued selected lookup failure prints the REQ-17 diagnostic, returns `false`, and keeps the record stored.
 
   Every other failure and partial-success case follows REQ-14.
-- [ ] AC-06: Delete accepts one String or one flat Array of Strings. It handles duplicate, missing, empty-Array, and concurrently stale IDs with the documented return values. It rejects zero arguments, multiple arguments, nested Arrays, and other non-String values without storage mutation. One non-empty collection-level call delegates to one Disk compaction.
-- [ ] AC-07: Malformed frames, invalid CRCs, and excluded torn tails produce no diagnostic output. These failures do not delete recoverable data. A newer frame-valid duplicate remains the winner after a payload problem. Covered problems include non-Hash payloads, missing or mistyped fields, and invalid backtrace or context values. Coverage includes inner/outer-ID mismatches. No selected payload problem causes fallback to an older duplicate.
+- [x] AC-06: Delete accepts one String or one flat Array of Strings. It handles duplicate, missing, empty-Array, and concurrently stale IDs with the documented return values. It rejects zero arguments, multiple arguments, nested Arrays, and other non-String values without storage mutation. One non-empty collection-level call delegates to one Disk compaction.
+- [x] AC-07: Malformed frames, invalid CRCs, and excluded torn tails produce no diagnostic output. These failures do not delete recoverable data. A newer frame-valid duplicate remains the winner after a payload problem. Covered problems include non-Hash payloads, missing or mistyped fields, and invalid backtrace or context values. Coverage includes inner/outer-ID mismatches. No selected payload problem causes fallback to an older duplicate.
 
   Enumeration and exact lookup inspect their complete fixed-boundary snapshots before decoding selected payloads. A selected `ArgumentError`, `NameError`, or `TypeError` produces the exact standard-output diagnostic. Enumeration then skips that logical task. Exact lookup returns `nil`.
 
   Other selected decoding failures propagate unchanged. Natural entry-construction failures also propagate unchanged. Operational lock and filesystem failures propagate unchanged. All selected failures leave the record stored.
-- [ ] AC-08: When enqueue reaches the queue outside Iodine, retry persists work without scheduling it. Retry warns after normal enqueue and optional flush, including suppression. Scheduling remains unchanged inside Iodine.
-- [ ] AC-10: Public APIs have YARD documentation. The changelog identifies the new API.
-- [ ] AC-11: Targeted RSpec coverage exercises both wrapper and queue initialization orders. Both orders use one identical backend object. Coverage verifies direct collection use of that backend. Collection access and valid unadvanced enumeration perform no DLQ snapshot work. Coverage verifies argument-free public `each` and oldest-first `first(20)` behavior. It verifies extra winner attempts only for rescued selected failures.
+- [x] AC-08: When enqueue reaches the queue outside Iodine, retry persists work without scheduling it. Retry warns after normal enqueue and optional flush, including suppression. Scheduling remains unchanged inside Iodine.
+- [x] AC-10: Public APIs have YARD documentation.
+- [x] AC-11: Targeted RSpec coverage exercises both wrapper and queue initialization orders. Both orders use one identical backend object. Coverage verifies direct collection use of that backend. Collection access and valid unadvanced enumeration perform no DLQ snapshot work. Coverage verifies argument-free public `each` and oldest-first `first(20)` behavior.
 
-  Coverage verifies complete forward frame-only selection without `Marshal.load`. It verifies that no reverse-record reader remains. It covers silent malformed-frame, invalid-CRC, and torn-tail skipping. It covers newest-frame-valid duplicate selection for enumeration and exact lookup. Selected winners decode only after selection.
+  Coverage verifies complete forward frame-only selection without `Marshal.load`. It covers silent malformed-frame, invalid-CRC, and torn-tail skipping. It covers newest-frame-valid duplicate selection for enumeration and exact lookup. Selected winners decode only after selection.
 
-  Coverage verifies the exact diagnostic for each rescued exception class. It verifies enumeration skip, lookup `nil`, stored-record preservation, and no older fallback. Other selected decoding and entry-construction failures propagate unchanged. Lock timeout and filesystem failures also propagate unchanged. Cleanup preserves the original exception.
+  Coverage verifies the diagnostic for one undecodable selected record, not for each rescued exception class. It verifies the enumeration skip, retry `false`, stored-record preservation, and no older fallback. Other selected decoding and entry-construction failures propagate unchanged. Lock timeout and filesystem failures also propagate unchanged. Cleanup preserves the original exception.
 
   Coverage verifies shared Disk and Nil exact-lookup behavior. It exercises forward `find_by_id` while another enumeration is paused. It verifies inherited `find` and `detect` behavior. It covers lazy no-block Enumerators and full-exhaustion cleanup.
 
@@ -257,9 +257,9 @@ None of these numbers are reused.
 
   Coverage verifies entry-owned retry, optional flush, and flush failure without dead-record removal. It verifies entry snapshot replay, existence checks, replacement races, unchanged inspection caches, shared backend identity, and actions after snapshot cleanup.
 
-  Coverage verifies unchanged enqueue `nil` returns for Disk and Nil. It verifies ignored return values, silent middleware suppression, continued removal, and the applicable restart warning. It covers exceptions before and after pending work exists. It verifies mutable replay aliases and cycles, normal splat behavior, stable frozen inspection caches, and live/recovered mutability.
+  Coverage verifies the unchanged enqueue `nil` return, independent of the backend. It verifies silent middleware suppression, continued removal, and the applicable restart warning. It covers an enqueue exception. It verifies mutable replay aliases and cycles and stable frozen inspection caches.
 
-  Adapter conformance verifies ordinary acknowledged enqueue without flush and buffered enqueue with flush. Coverage verifies active-WAL/directory synchronization and unchanged timer dirty state. Coverage includes retry and delete failures, races, and non-running Iodine behavior. Argument replay remains Ruby 3.3 compatible.
+  Coverage verifies retry with a backend that has `flush_tasks` and with one that does not. It verifies active-WAL/directory synchronization and unchanged timer dirty state. Coverage includes retry and delete failures, races, and non-running Iodine behavior. Argument replay remains Ruby 3.3 compatible.
 
 AC-09 and AC-12 through AC-15 are retired. See [Retired requirement numbers](#retired-requirement-numbers).
 

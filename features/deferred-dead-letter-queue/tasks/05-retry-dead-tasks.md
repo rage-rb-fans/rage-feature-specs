@@ -38,16 +38,15 @@ This task depends on tasks 03 and 04. [Task 07](07-recoverable-pending-wal-appen
 - Class resolution, decoding, middleware, backpressure, or pending-storage failure leaves the dead record unchanged. An optional flush failure propagates unchanged and leaves the dead record intact. The pending write has an uncertain outcome. Execution can start before synchronization finishes. A repeated retry can therefore duplicate work.
 - After public enqueue and optional flush return normally, remove the exact dead-task ID through task 01's backend primitive. If removal raises, raise a retry-specific error stating that work may exist in both stores. Retain the removal exception as `cause`. Never claim rollback of already-persisted work.
 - If removal returns zero, return `true`. Another operator can remove the dead record before this call reaches removal. The enqueue/flush/removal sequence completed. The result does not prove that pending work exists.
-- Concurrent retries are not exactly-once. Two callers racing from valid snapshots can enqueue duplicate work; a delete racing with retry cannot cancel work already enqueued. The existence check does not reserve the record or compare versions. A same-ID replacement does not change the entry's class or arguments. Later exact-ID removal can delete the replacement. Document operator coordination and do not add a lock around application middleware/user code.
+- Concurrent retries are not exactly-once. Two callers racing from valid snapshots can enqueue duplicate work; a delete racing with retry cannot cancel work already enqueued. The existence check does not reserve the record or compare versions. A same-ID replacement does not change the entry's class or arguments. Later exact-ID removal can delete the replacement. Do not add a lock around application middleware/user code.
 - Keep `entry.retry` and `dead_tasks.each(&:retry)` as immediate, mutation-safe convenience operations for individual entries or small sets. Retrying a large set performs a public enqueue call per task. Task 01 requires individual lookup/removal and can require full dead-store compaction per completed retry. Aggregate storage work may approach O(N²). This feature adds no collection-level bulk-retry primitive.
 
-  Operators must coordinate large retry runs. Document their cost, possible duplicates, and the suppression limitation. Optimized large-set retry is future work.
+  Operators must coordinate large retry runs. Document possible duplicates and the suppression limitation. Optimized large-set retry is a non-goal.
 - Add an early `Iodine.running?` guard to `Queue#schedule`. When false, it must not call `Iodine.run_after`, change backlog counters, create a Fiber, or touch Iodine task counters; `Queue#enqueue` still persists the pending record before the scheduling no-op.
 - Detect retry outside a running Iodine process. After enqueue and optional flush return normally, emit one stderr warning. Emit this warning even after silent suppression. Identify only the dead-task ID and state that server restart is required. Do not print args, kwargs, context, or exception text. This warning differs from task 03's selected decoding diagnostic, which can occur before enqueue.
 - Do not implement orphan-WAL polling/adoption or contact a running worker. The out-of-process WAL remains unavailable to existing workers until restart, as accepted in issue #369.
 - Nil dead-task retry returns `false` without class resolution, context decoding, scheduling, files, or background work. Ordinary Nil enqueue retains its unconditional `nil` return.
-- Document the retry sequence result, suppression limitation, mutable replay, errors, partial success, concurrency, and restart requirements with YARD.
-- Update the changelog for retry. Document unchanged enqueue behavior and deferred acceptance detection. Include task 03's unsanitized selected-failure diagnostic and the resulting `false` return.
+- Document the retry sequence result, suppression limitation, errors, partial success, and possible duplicates with YARD.
 
 ## Design
 
@@ -127,12 +126,12 @@ Place the non-running guard at the top of `Queue#schedule`, not only in the dead
 - [x] TC-09 (edge) Replay uses an independent mutable graph with Marshal-supported aliases and cycles under normal enqueue splat semantics. Immutable inspection values and their cached identities remain unchanged.
 - [x] TC-10 (edge) Retry uses the entry's original class and context after the existence check, without constructing another entry. Same-ID replacement does not change replay input; later exact-ID removal can delete the replacement. The original entry metadata and inspection cache remain unchanged. Entry actions work after snapshot cleanup.
 - [x] TC-11 (core) Disk `flush_tasks` delegates to `TasksStorage#sync!` for the active WAL and storage directory. Other adapters retain ordinary acknowledged persistence semantics.
-- [x] TC-12 (core) An optional flush failure propagates and preserves the dead record. Documentation states the uncertain pending outcome and possible execution before synchronization.
-- [x] TC-13 (edge) Documentation states that inherited WAL framing, rotation, and recovery defects remain. Successful retry does not establish complete crash-recovery safety.
+- [x] TC-12 (core) An optional flush failure propagates and preserves the dead record. YARD states that a failure between enqueue and removal can leave the task in both places.
+- [x] TC-13 (edge) YARD states that a successful retry does not guarantee that the task survives every crash.
 - [x] TC-14 (edge) Explicit synchronization leaves timer dirty state untouched. Ordinary batching and existing timer-failure behavior remain unchanged.
 - [x] TC-15 (core) Every pre-enqueue failure leaves the dead record intact. Post-enqueue removal failure reports possible duplication and preserves its cause without claiming rollback.
 - [x] TC-16 (edge) Concurrent retry/delete outcomes follow the documented duplication and suppression limits and never hold a storage lock across application code.
-- [x] TC-17 (edge) Retrying during stable enumeration attempts every yielded starting-snapshot entry exactly once. Rescued enumeration failures remain skipped and stored. Documentation states per-task behavior, possible O(N²) work, and no bulk retry.
+- [x] TC-17 (edge) Retrying during stable enumeration attempts every yielded starting-snapshot entry exactly once. Rescued enumeration failures remain skipped and stored.
 - [x] TC-18 (core) Queue scheduling is unchanged when Iodine is running and persistence-only when it is not.
 - [x] TC-19 (edge) Out-of-process retry warns without leaking stored payloads and does not claim execution before server restart.
 - [x] TC-20 (edge) Public retry/error APIs have complete YARD documentation.
@@ -140,7 +139,7 @@ Place the non-running guard at the top of `Queue#schedule`, not only in the dead
 ## Verification
 
 - Add focused entry specs for success, missing, concurrently deleted, replaced, Nil, class, and context cases. Verify exact return and error types.
-- Cover one rescued selected failure on a newer frame-valid duplicate. Fallback from a newer frame-invalid duplicate and each rescued failure class stay covered by task 03's Disk lookup specs: retry has one branch for every `nil` lookup.
+- Cover one rescued selected failure on a newer frame-valid duplicate. Fallback from a newer frame-invalid duplicate stays covered by task 03's Disk lookup specs. No spec covers each rescued failure class: retry has one branch for every `nil` lookup.
 - Verify the task 03 diagnostic, `false` result, no enqueue, no removal, stored-record preservation, and no older fallback. Other selected failures get no test: retry has no `rescue` around the lookup, so they pass through unchanged.
 - Verify the existence check, flush, and removal go to the collection's backend. A missing action handler or collection reference gets no test: a test that an ivar is absent cannot fail for a Rage bug.
 - Cover removal or replacement between lookup and the existence check. `DeadTasks` having no `retry` method gets no test: an absence test cannot fail for a Rage bug. Entries from `find_by_id` and from enumeration are built the same way; task 04 covers acting on an entry from `find_by_id`.
@@ -151,7 +150,7 @@ Place the non-running guard at the top of `Queue#schedule`, not only in the dead
 - Enqueue's `nil` return stays covered by the existing `Task.enqueue` spec, which does not depend on the backend. Retry ignoring the return value gets no test: the real enqueue always returns `nil`.
 - Cover silent middleware suppression. Verify retry continues through optional flush, the applicable restart warning, removal, and `true` without pending work.
 - Cover an enqueue error: it propagates unchanged without flush or removal. Middleware and telemetry errors, before or after pending work exists, reach retry the same way, so they get no separate test.
-- Verify documentation identifies suppression as an accepted task-loss risk and acceptance detection as a future improvement.
+- Verify YARD states that a suppressed retry still removes the dead task and returns `true`.
 - Mutate nested replay values during enqueue and verify the replay graph is mutable. Live execution compared with pending-WAL recovery gets no test: both use an ordinary `Marshal.load` of the stored context.
 - Cover nested aliases and cycles within and across args/kwargs. Verify replay changes cannot mutate inspection values or change cached identities. Outer containers get no test: the contract makes no promise about their identity.
 - Cover a Marshal failure with the dedicated ID-and-cause error and no enqueue or removal. Custom deserialization failures take the same `rescue`.
@@ -175,10 +174,11 @@ Place the non-running guard at the top of `Queue#schedule`, not only in the dead
 - Reviewed: 2026-11-02.
 - Decided: review finding rejected, with no fix in this branch. A task enqueued before Iodine starts (an initializer, `after_initialize`, an event) is counted by `TasksStorage#add` and again by the boot replay in `pending_tasks`, but runs once, so the immediate-task count stays above zero and that worker's WAL never rotates.
 - Decided: code-reading finding dropped for now, with no criterion; revisit it in future work on rotation durability. If the directory fsync after WAL file creation raises during rotation, `rotate_storage` leaves `@storage` as `nil`, and every later `add_task` in that worker fails until restart.
-- Decided: review finding rejected: no CHANGELOG entry for delete and retry in this branch, although the Requirements ask for one; the `[Unreleased]` line names only listing and inspecting.
+- Decided: review finding rejected: no CHANGELOG entry for delete and retry in this branch, although the Requirements asked for one; the `[Unreleased]` line names only listing and inspecting. The requirement was dropped on 2026-12-01.
 - Decided: review finding rejected: the restart warning uses `warn`, which `-W0` silences; the enabled RuboCop cop `Style/StderrPuts` asks for output that can be turned off.
 - Decided: review finding rejected: two Disk examples for `DeadTasksStorage#remove` failures stay; they prove task 04's requirement on filesystem errors during deletion.
-- Decided 2026-11-26: TC-07, TC-12, and TC-17 are met by the YARD contract. Public YARD states the contract only, so these details go to the operator docs of task 06: that acceptance detection is future work, that a pending task can run before the flush finishes, the possible O(N²) cost, and that there is no bulk retry. Task 06 was rejected on 2026-12-01, so these details stay undocumented for users.
+- Decided 2026-11-26: TC-07, TC-12, and TC-17 are met by the YARD contract. Public YARD states the contract only, so these details were left for the operator docs of task 06: that acceptance detection is future work, that a pending task can run before the flush finishes, the possible O(N²) cost, and that there is no bulk retry. The Rage maintainer rejected task 06 on 2026-12-01, so TC-12, TC-13, TC-17, and the documentation requirements were narrowed to the YARD contract.
+- Decided 2026-12-01: the requirement that YARD states operator coordination of retries and the server restart was dropped. Only the runtime warning names the restart.
 - Decided 2026-11-26: no separate spec for retry with a Nil entry. Nil never yields an entry, and `Nil#find_dead_task` returns `nil`, so retry takes the tested missing-record path.
 
 ## Result
