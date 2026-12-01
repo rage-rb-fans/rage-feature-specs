@@ -35,7 +35,7 @@ This task depends on task 02 and implements REQ-11 plus the deletion and enumera
 - A stale entry object can delete only its exact logical ID. If another worker/process already removed it, return `false`; never delete a different or newly unrelated entry.
 - Propagate `DeadTasksLockTimeout` and filesystem errors from the backend. Do not report success when task 01 cannot confirm durable replacement; preserve its documented uncertainty when rename succeeds but directory `fsync` fails.
 - Concurrent deletions remain serialized by task 01's permanent lock. Overlapping callers may split the successful count according to lock order, but together remove only the requested logical IDs without resurrecting records or losing unrelated entries.
-- A delete racing with retry does not cancel work already enqueued by the retry. Cross-operation behavior remains at-least-once and is documented for task 05 and task 06.
+- A delete racing with retry does not cancel work already enqueued by the retry. Cross-operation behavior remains at-least-once and is documented for task 05.
 - Deletion output and errors must not expose record payloads. Task 02's selected decoding diagnostic can still occur during `each(&:delete)`. That diagnostic contains an unsanitized ID and exception message. Fully document return values, validation, enumeration mutation, concurrency, and failure uncertainty with YARD.
 
 ## Design
@@ -95,7 +95,7 @@ Task 02's open descriptor continues reading its fixed view after deletion rename
 - Reviewed: 2026-11-02.
 - Decided: review finding S1 rejected, with no docs and no follow-up task. S1: a long public `delete` holds the dead-task lock longer than about 1.5 s, so a worker's `add_dead_task` in `Queue#abandon_task` raises `DeadTasksLockTimeout`; the task stays pending and runs again after restart, and for an immediate task the WAL may stop rotating.
 - Decided: code-reading finding dropped for now, with no criterion. `DeadTask#inspect` shows `@__backend`, so `p entry` or an IRB echo prints the Disk backend, including the serialized arguments of pending delayed tasks.
-- Decided 2026-11-26: TC-08 is met by the YARD guidance on bulk deletion. Public YARD states the contract only, so the O(N²) repeated-compaction cost and the O(selected IDs) accumulator memory go to the operator docs of task 06.
+- Decided 2026-11-26: TC-08 is met by the YARD guidance on bulk deletion. Public YARD states the contract only, so the O(N²) repeated-compaction cost and the O(selected IDs) accumulator memory go to the operator docs of task 06. Task 06 was rejected on 2026-12-01, so these details stay undocumented for users.
 - Decided 2026-11-26: no spec for zero or two arguments to `DeadTasks#delete`. Ruby's method arity raises `ArgumentError`, so such a test cannot fail for a Rage bug. Descriptor cleanup during `each(&:delete)` stays covered by the task 02 traversal specs.
 
 ## Result

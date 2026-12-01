@@ -1,8 +1,10 @@
 ---
-status: draft
+status: rejected
 ---
 
 # Add Rake operations and documentation
+
+> Rejected on 2026-12-01 by the Rage maintainer. Do not implement this task.
 
 ## Goal
 
@@ -28,7 +30,7 @@ This task follows completion of tasks 02 through 05. It implements REQ-21 throug
 - Document entry-owned enqueue, optional backend flush, and removal. Disk flush synchronizes the active WAL and storage directory before removal. An adapter may omit flush under its ordinary acknowledged persistence semantics. Flush failure preserves the record but leaves the pending outcome uncertain. Execution can start before synchronization completes. Removal failure reports possible duplication and preserves its cause.
 - After enqueue and optional flush return normally without active Iodine, retry prints the restart-required warning prominently. This warning also occurs after silent suppression without pending work. Do not claim that a currently running server will discover the out-of-band WAL.
 - Nil backend list is empty. Show/delete report missing IDs; retry reports not retried. No command creates persistence files.
-- Explain that successful retry retains inherited WAL crash-recovery limitations. Explicit synchronization does not repair framing, rotation, recovery, or cleanup defects. Task 07 remains deferred and does not block retry.
+- Explain that successful retry retains inherited WAL crash-recovery limitations. Explicit synchronization does not repair framing, rotation, recovery, or cleanup defects. Task 07, which covered these repairs, was rejected.
 - Document private shared backend ownership and entry actions after snapshot cleanup. State that retry checks existence but uses the entry's original class and serialized context. Document that same-ID replacement does not change replay input and later exact-ID removal can delete the replacement. Document ID-based retry as caller-side `find_by_id(id)` followed by `entry.retry`. State that `DeadTasks` has no `retry` method. Do not describe an action handler or a second retry implementation.
 - Add RSpec coverage for task loading, argument validation, output redaction/full-output boundaries, partial outcomes, final process/task failure status, and Disk/Nil delegation.
 - Add or update YARD and deferred user documentation. Cover dead-letter triggers, retention, Disk and Nil behavior, collection order, and `first(20)` skip semantics. Include Ruby and Rake examples, field meanings, shared backend identity, traversal laziness, and independent traversal executions. Cover physical-corruption skipping and newest-frame-valid selection without shared schema validation. Document the exact selected `ArgumentError`, `NameError`, and `TypeError` behavior. Include the standard-output diagnostic, enumeration skip, lookup `nil`, retry `false`, stored-record preservation, and no older fallback. State that the diagnostic ID and error message are not sanitized or truncated. Document unchanged propagation for other selected failures and operational errors. Also cover incompatible contexts, fresh retry, races, restart, filesystem assumptions, storage versions, performance, adapter complexity, and sensitive-data risks.

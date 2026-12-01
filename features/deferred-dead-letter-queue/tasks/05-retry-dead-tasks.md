@@ -12,7 +12,7 @@ Let trusted operators retry dead tasks through the Ruby API with fresh state and
 
 Task 02 establishes passive entries. Task 03 adds exact lookup and safe argument decoding. Task 04 gives active entries the shared backend privately and adds direct deletion. Task 01 supplies durable pending/dead storage but no atomic transaction spans the two files.
 
-This task depends on tasks 03 and 04. [Task 07](07-recoverable-pending-wal-appends.md) remains independent future work and does not block retry. Task 05 implements REQ-12 through REQ-16, retry-related REQ-18 through REQ-20, REQ-24 through REQ-26, and REQ-30, plus AC-05, AC-08, and the retry/concurrency portion of AC-11. Follow [ADR-001](../adr/001-public-dead-task-object-model.md) and [ADR-002](../adr/002-dead-task-retry-lifecycle.md).
+This task depends on tasks 03 and 04. [Task 07](07-recoverable-pending-wal-appends.md) was rejected on 2026-12-01. Task 05 implements REQ-12 through REQ-16, retry-related REQ-18 through REQ-20, REQ-24 through REQ-26, and REQ-30, plus AC-05, AC-08, and the retry/concurrency portion of AC-11. Follow [ADR-001](../adr/001-public-dead-task-object-model.md) and [ADR-002](../adr/002-dead-task-retry-lifecycle.md).
 
 ## Requirements
 
@@ -46,7 +46,6 @@ This task depends on tasks 03 and 04. [Task 07](07-recoverable-pending-wal-appen
 - Detect retry outside a running Iodine process. After enqueue and optional flush return normally, emit one stderr warning. Emit this warning even after silent suppression. Identify only the dead-task ID and state that server restart is required. Do not print args, kwargs, context, or exception text. This warning differs from task 03's selected decoding diagnostic, which can occur before enqueue.
 - Do not implement orphan-WAL polling/adoption or contact a running worker. The out-of-process WAL remains unavailable to existing workers until restart, as accepted in issue #369.
 - Nil dead-task retry returns `false` without class resolution, context decoding, scheduling, files, or background work. Ordinary Nil enqueue retains its unconditional `nil` return.
-- Task 06's multi-ID Rake retry calls `find_by_id(id)` and then `entry.retry` independently for every requested ID. The command reports partial results. The command is not an atomic or optimized bulk-retry primitive.
 - Document the retry sequence result, suppression limitation, mutable replay, errors, partial success, concurrency, and restart requirements with YARD.
 - Update the changelog for retry. Document unchanged enqueue behavior and deferred acceptance detection. Include task 03's unsanitized selected-failure diagnostic and the resulting `false` return.
 
@@ -80,7 +79,7 @@ Disk implements `flush_tasks` by calling `@tasks_storage.sync!`. `respond_to?(:f
 
 `Task.enqueue` remains unchanged and returns `nil` after normal completion. Retry does not inspect this return value. A normal return does not prove that the intended queue call occurred. Silent middleware suppression can therefore remove the dead record without creating pending work. Acceptance detection and suppression retention remain future improvements.
 
-The implementation also preserves the specified removal-error wrapper and restart warning. Silent suppression still reaches removal and the applicable warning. The retry Boolean reports sequence completion, not queue acceptance. Task 07 remains deferred. Retry does not wait for pending-WAL boundary or source-cleanup repairs.
+The implementation also preserves the specified removal-error wrapper and restart warning. Silent suppression still reaches removal and the applicable warning. The retry Boolean reports sequence completion, not queue acceptance. Task 07 was rejected on 2026-12-01. Retry does not wait for pending-WAL boundary or source-cleanup repairs.
 
 `TasksStorage#sync!` is internal to Disk. The method synchronizes the currently active WAL file, then the storage directory. A synchronization failure propagates and preserves the source dead record. The method leaves the timer's dirty state untouched. Ordinary timer batching remains unchanged.
 
@@ -99,7 +98,7 @@ Place the non-running guard at the top of `Queue#schedule`, not only in the dead
 ## Implementation constraints
 
 - Never remove a dead record before public enqueue and optional flush return normally. Do not require proven queue acceptance.
-- Defer WAL boundary repair, short-write handling, and source-cleanup fixes to independent task 07. Task 07 is not a prerequisite.
+- Do not add WAL boundary repair, short-write handling, or source-cleanup fixes. Task 07 covered them and was rejected on 2026-12-01.
 - Do not change rotation, recovery copying, file lifecycle, or timer policy in this task. One exception: the directory fsync after WAL file creation (see Design).
 - Keep WAL synchronization inside Disk, behind optional `flush_tasks`. Preserve the public `Task.enqueue` and shared enqueue/`add_task` signatures.
 - Keep retry orchestration only in `DeadTask#retry`. Do not add backend `retry_dead_task` or `finalize_dead_task_retry` methods.
@@ -179,7 +178,7 @@ Place the non-running guard at the top of `Queue#schedule`, not only in the dead
 - Decided: review finding rejected: no CHANGELOG entry for delete and retry in this branch, although the Requirements ask for one; the `[Unreleased]` line names only listing and inspecting.
 - Decided: review finding rejected: the restart warning uses `warn`, which `-W0` silences; the enabled RuboCop cop `Style/StderrPuts` asks for output that can be turned off.
 - Decided: review finding rejected: two Disk examples for `DeadTasksStorage#remove` failures stay; they prove task 04's requirement on filesystem errors during deletion.
-- Decided 2026-11-26: TC-07, TC-12, and TC-17 are met by the YARD contract. Public YARD states the contract only, so these details go to the operator docs of task 06: that acceptance detection is future work, that a pending task can run before the flush finishes, the possible O(N²) cost, and that there is no bulk retry.
+- Decided 2026-11-26: TC-07, TC-12, and TC-17 are met by the YARD contract. Public YARD states the contract only, so these details go to the operator docs of task 06: that acceptance detection is future work, that a pending task can run before the flush finishes, the possible O(N²) cost, and that there is no bulk retry. Task 06 was rejected on 2026-12-01, so these details stay undocumented for users.
 - Decided 2026-11-26: no separate spec for retry with a Nil entry. Nil never yields an entry, and `Nil#find_dead_task` returns `nil`, so retry takes the tested missing-record path.
 
 ## Result

@@ -1,8 +1,10 @@
 ---
-status: draft
+status: rejected
 ---
 
 # Preserve recoverable pending-WAL appends
+
+> Rejected on 2026-12-01 by the Rage maintainer. Do not implement this task.
 
 ## Goal
 
