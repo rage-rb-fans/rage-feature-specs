@@ -45,6 +45,11 @@ main WAL joins the first record copied after it. That record fails its CRC and i
 its source file is deleted. Adoption depends on this fix, because boot recovery finishes an
 adoption that a crash or a shutdown cut off.
 
+The DLQ feature rejected a wider repair of pending-task WALs
+([DLQ task 07](../deferred-dead-letter-queue/tasks/07-recoverable-pending-wal-appends.md)),
+because the repair was outside that feature's scope. This feature needs a part of it: without
+the fix, AC-03 cannot hold. Task 01 takes only that part of DLQ task 07.
+
 Out-of-process retry no longer tells the operator that a server restart is required. The
 warning says when a running server will pick up the task (see Q-01).
 
@@ -62,6 +67,11 @@ Each constraint below rules out a class of solutions.
 - **A writer never writes again to a WAL it has released.** The adopter deletes the source
   file after the copy. A writer that keeps its file descriptor and locks it again writes into a
   deleted file, and those tasks are lost.
+- **Deleting a WAL never loses a task of another process.** A process opens a WAL first and
+  locks it second. Between the two steps, a worker can finish adopting that WAL and delete it.
+  The process then locks a deleted file, uses it as its main WAL, and its tasks are lost. Boot
+  recovery has this race today. Adoption makes it possible while requests run, so it must be
+  closed for every process that locks a WAL, not only for workers.
 - **Adoption copies only complete records.** A writer killed during a write leaves an
   unfinished last line. If that line is copied into the worker's own WAL, the worker's next
   record joins it, fails its CRC, and is dropped at the next replay. That record belongs to the
@@ -105,7 +115,7 @@ Each constraint below rules out a class of solutions.
 - Enqueue in the server's master process before the fork.
 - Keeping out-of-server processes away from orphan WALs. A process that creates the disk
   backend (the first enqueue or `Rage::Deferred.dead_tasks` call) still locks every orphan WAL
-  it finds. Their tasks wait until that process releases them. No task is lost.
+  it finds. Their tasks wait until that process releases them.
 - Other repairs to pending-task storage: short writes, appends after a failed write, a failed
   timer `fsync`, and the source cleanup in rotation.
 - A new telemetry span, a new public method, or a change to the storage format or version.
@@ -153,13 +163,15 @@ Each constraint below rules out a class of solutions.
   records are recovered, and every record copied or written after them stays recoverable.
 - [ ] AC-14: If making the copied records durable fails during boot recovery, the source WAL
   stays in the storage directory.
+- [ ] AC-15: If a process opens a WAL while a worker deletes that WAL after copying it, the
+  tasks that the process then enqueues are not written to the deleted file and are not lost.
 
 ## Tasks
 
 - [ ] 01 — Unfinished records no longer damage other records: a process cuts its main WAL back
   to the last complete record before the first append. Boot recovery copies only complete
-  records, and deletes a source only after the main WAL and its directory are synced. Leaves
-  task 02 one safe copy-and-delete path to use.
+  records, and deletes a source only after the main WAL and its directory are synced. A process
+  never uses a deleted WAL as its main WAL. Leaves task 02 one safe copy-and-delete path to use.
 - [ ] 02 — Running workers adopt orphan WALs on a timer, schedule their tasks, and delete the
   source after the copy is durable; the retry warning changes. Leaves tasks from out-of-server
   processes running without a restart.
