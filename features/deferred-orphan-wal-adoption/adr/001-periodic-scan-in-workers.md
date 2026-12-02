@@ -66,6 +66,6 @@ interval are left to task 02's design.
 - Each worker that scans lists the storage directory once per interval, also when no other
   process ever writes tasks.
 - A task from an out-of-server process starts at most one interval after its WAL is free.
-- The writer's release point decides how soon its WAL is free. Feature Q-01 decides it.
+- An out-of-server process frees its WAL when it exits, so its tasks wait until then.
 - Adoption becomes a runtime path. Unfinished tails, source deletion, and the worker's task
   counts matter while requests run, not only at boot.
