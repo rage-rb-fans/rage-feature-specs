@@ -12,8 +12,9 @@ running server without a restart. Such processes are a console, IRB, a user's Ra
 script, and an out-of-process `DeadTask#retry`.
 
 Today these processes only write the task to a WAL file. When the process exits, its WAL stays
-on disk and no process holds it. Workers read such files only at boot, so the task waits for the
-next server restart. After an out-of-process retry, Rage prints "server restart is required".
+on disk and no process holds it. Workers read such files only at boot, so the task waits until a
+worker starts, usually at the next server restart. After an out-of-process retry, Rage prints
+"server restart is required".
 
 ## Terms
 
@@ -23,19 +24,31 @@ next server restart. After an out-of-process retry, Rage prints "server restart 
   or a process without a running server.
 - **Orphan WAL** — a WAL that no process holds the lock on. Only the lock decides this, not
   whether the writer process is still alive.
+- **Unfinished record** — the bytes after the last newline of a WAL, left by a write that
+  stopped halfway. A record is complete when it ends with a newline, also when its CRC is
+  wrong.
+- **Main WAL** — the WAL that a process holds and writes its own tasks to. The server has one
+  main WAL per worker process, so a server with one worker has one main WAL. An out-of-server
+  process has its own main WAL until it exits. A process gets its main WAL when it creates the
+  disk backend. It keeps the first orphan WAL it locks as its main WAL, or it creates a new WAL
+  if it locks none. Rotation replaces a worker's main WAL with a new one. Only the lock decides
+  whether a file is an orphan WAL or a main WAL, so the same file can be an orphan WAL first and
+  a main WAL later.
 - **Out-of-server process** — a process that writes tasks while `Iodine.running?` is false:
   a console, IRB, a Rake task, a script. The server's master process before the fork is out of
   scope (see Non-goals).
-- **Adopt** — a running worker takes the lock on an orphan WAL, copies its records into its own
+- **Adopt** — a running worker takes the lock on an orphan WAL, copies its records into its main
   WAL, schedules the tasks, and deletes the source file.
 - **Adopter** — the running worker that adopts an orphan WAL. It only copies the WAL's records,
   schedules their tasks, and deletes the file. It does not enqueue new tasks.
 - **Creator** — the process that creates a new WAL for its own tasks: a worker at boot or in
   rotation, or an out-of-server process on its first enqueue or `Rage::Deferred.dead_tasks`
   call. The creator, not the adopter, writes the tasks that its own code enqueues.
-- **Boot recovery** — what a worker does with orphan WALs when the server starts. It takes them
-  over, copies them into its own WAL, schedules their tasks, and deletes the copied files. This
-  code exists today. Adoption does the same job on a timer while the server runs.
+- **Boot recovery** — what a worker does with orphan WALs when its process starts. A worker
+  process starts when the server starts, and when Iodine starts a new worker after a worker
+  crashed. In this spec, "at boot" means this moment. The worker takes the orphan WALs over, keeps
+  one as its main WAL, copies the others into it, schedules their tasks, and deletes the copied
+  files. This code exists today. Adoption does the same job on a timer while the worker runs.
 
 ## Proposed behavior
 
@@ -50,11 +63,9 @@ when it exits. An earlier release, after `DeadTask#retry` or after every enqueue
 this feature. It would need a way to reuse the released file, or a loop of 10,000 retries creates
 10,000 files. It can be added later as a separate task that also updates the warning.
 
-Existing code changes in four places:
+Existing code changes in three places:
 
 - The warning after an out-of-process retry no longer says that a server restart is required.
-- After a process locks a WAL, it checks that the file still exists at its path. Another process
-  can delete the file between the open and the lock.
 - A process creates a new WAL first and locks it second. Between the two steps, the file has no
   lock, so another worker's scan can adopt and delete it. The creator closes this gap and never
   writes to a deleted WAL.
@@ -69,11 +80,6 @@ Each constraint below rules out a class of solutions.
 - **Ownership.** The adopter takes the lock with `LOCK_EX | LOCK_NB` and skips a file it cannot
   lock. It never reads, appends to, or deletes a WAL that another process holds. Without this,
   the owner and the adopter write to one file with no coordination, and records are lost.
-- **Deleting a WAL never loses a task of another process.** A process opens a WAL first and
-  locks it second. Between the two steps, the adopter can finish adopting that WAL and delete it.
-  The process then locks a deleted file and writes its tasks to it. So every process that locks
-  a WAL checks after the lock that the path still leads to the same file, and skips the file if
-  not. The adopter deletes the source before it releases the lock, or the check is not safe.
 - **A new WAL is never adopted before its creator locks it.** The creator creates the file first
   and locks it second. Between the two steps, the adopter's scan sees an empty file with no
   lock, adopts it, and deletes it. The creator then locks the deleted file and writes its own
@@ -81,6 +87,9 @@ Each constraint below rules out a class of solutions.
   lost if the worker stops before they finish, also on a graceful restart. If the creator is an
   out-of-server process, its tasks are lost at once. Today the creator also waits for the lock
   with a blocking `flock`, which freezes the creator's worker while the adopter holds the file.
+  In rotation, the worker has no main WAL between the moment it takes the old file away and the
+  moment the new one is in place. The fix must not let other fibers run in that window, for
+  example by waiting for the lock with `sleep`. Otherwise their enqueues fail.
 - **Unfinished records are removed before a merge.** A writer killed during a write, or a
   worker that crashes in the middle of a copy, leaves an unfinished record at the end of a WAL.
   Today the next record written or copied after it joins it, fails its CRC, and is dropped at
@@ -88,22 +97,33 @@ Each constraint below rules out a class of solutions.
   complete record before its first append, and boot recovery and adoption copy only complete
   records. A WAL with no complete record becomes empty. Complete records, also ones with a bad
   CRC, stay as they are: replay already skips them.
-- **At-least-once, never zero times.** The adopter writes the records into its own WAL, makes
+- **At-least-once, never zero times.** The adopter writes the records into its main WAL, makes
   them durable, and deletes the source last. A crash between the steps leaves the tasks in both
   files, so they can run twice. A crash must never leave a task in neither file. No
   exactly-once transfer or execution.
 - **Adopted tasks keep their task IDs and their run time.** The source file can hold `rem`
   records for the same IDs, and replay keeps the newest entry for each ID. A delayed task runs
-  at its original `publish_at`.
+  at its original `publish_at`. If that time has already passed at adoption, the task runs at
+  once. If many adopted tasks are overdue, they all start at the same time. Boot recovery does
+  the same, and this feature does not limit it.
 - **The worker's storage state stays correct.** The immediate and delayed task counts include
-  the adopted tasks, and the size limit grows when copied data fills most of the file, as boot
-  recovery does. Adoption and rotation both copy records and yield, so they must not write to a
-  WAL file that the other one replaced or closed. Without correct counts, the WAL never rotates
-  and grows without limit.
+  the adopted tasks. Adoption does not raise the size limit. If the copy takes the WAL over the
+  limit, the WAL rotates as usual. Rotation does not start while an adoption runs, and an
+  adoption does not start while a rotation runs. The adopter counts the adopted tasks only after
+  the copy is durable, so a failed attempt does not change the counts. Without correct counts,
+  the WAL never rotates and grows without limit.
 - **Requests keep running during adoption.** The timer callback runs on the root fiber, so the
   adoption work runs in a scheduled fiber and rescues its own errors. The copy reads in bounded
-  chunks and yields between batches. A failed adoption leaves the source file for a later scan
-  or the next boot.
+  chunks and yields between batches.
+- **A failed adoption does not repeat on every scan.** A failure can come back every time, for
+  example on a full disk. The adopter logs the error, keeps the source WAL open and locked, and
+  tries it again itself after a pause. The pause grows after each failure, up to a cap of
+  minutes, not hours. Task 02's design chooses the values. While the adopter holds the lock,
+  other adopters skip the file. If the adopter exits first, the file is an orphan WAL again, and
+  another adopter or boot recovery takes it. The records that a failed attempt already copied
+  stay in the adopter's main WAL. They have the same task IDs as the source, so replay runs each
+  task once. The adopter never truncates its main WAL, because other fibers append to it between
+  batches.
 - **Blocking cost stays on rare paths.** Each scan costs one directory listing and one
   non-blocking `flock` per candidate file. Reading the source and the `fsync` of the WAL and its
   directory before the delete block the worker. They happen only when an orphan WAL exists.
@@ -111,7 +131,8 @@ Each constraint below rules out a class of solutions.
 - **Shutdown.** No adoption starts once `Iodine.stopping?` is true. An adoption that shutdown
   cuts off leaves the source file in place, and boot recovery takes it.
 - **One bad task does not stop the others.** A task that fails to load (a removed class, a
-  `Marshal` error, `TypeError`) is logged and skipped like at boot.
+  `Marshal` error, `TypeError`) is logged and skipped. The adopter does not copy it into its main
+  WAL, and it still deletes the source WAL after copying the other tasks.
 - **The queue decides when work runs.** The backend finds and copies adopted tasks. The queue
   schedules them. A new backend method is Disk-specific in meaning, so it is optional in the
   backend contract, and its caller checks `respond_to?`.
@@ -133,6 +154,11 @@ Each constraint below rules out a class of solutions.
 - Keeping the tasks of a killed out-of-server process. Such a process has no `fsync` timer, so
   a plain enqueue stays in Ruby's write buffer until the process exits normally. `kill -9` or an
   out-of-memory kill drops it. `DeadTask#retry` flushes the WAL, so a retried task is kept.
+- Protecting a process that locks an orphan WAL just as an adopter deletes it. A process opens
+  a WAL first and locks it second. The adopter can delete the file and release its lock between
+  these two calls. The process then locks a file that no longer exists and writes its tasks to
+  it, and those tasks are lost. The window is the time between two system calls, so the risk is
+  accepted.
 
 ## Acceptance criteria
 
@@ -145,8 +171,8 @@ Each constraint below rules out a class of solutions.
   crash damages no other record, including records written after the restart.
 - [ ] AC-04: If an orphan WAL ends with an unfinished record, its complete records are adopted,
   and the worker's own later records stay recoverable.
-- [ ] AC-05: An adopted delayed task runs at its original time. A task that the source WAL
-  already marked as removed does not run.
+- [ ] AC-05: An adopted delayed task runs at its original time, or at once if that time has
+  already passed. A task that the source WAL already marked as removed does not run.
 - [ ] AC-06: While a worker adopts a large WAL, the worker keeps serving requests.
 - [ ] AC-07: After many adoptions, the worker's WAL still rotates when it is over the size limit.
 - [ ] AC-08: If an adopted task fails to load, Rage logs it, and the other tasks in the file run.
@@ -157,8 +183,6 @@ Each constraint below rules out a class of solutions.
 - [ ] AC-11: After an out-of-process retry, the warning says that a running server can pick up
   the task after this process exits, instead of "server restart is required". The warning does
   not promise that the task runs: middleware can suppress the enqueue, and no server may run.
-- [ ] AC-12: If a process opens a WAL while a running worker adopts and deletes that WAL, the
-  tasks that the process then enqueues are not written to the deleted file and are not lost.
 - [ ] AC-13: If a process takes over a WAL that ends with an unfinished record, the record is
   removed before the process appends. The WAL's complete records and every later record stay
   recoverable.
@@ -167,16 +191,21 @@ Each constraint below rules out a class of solutions.
 - [ ] AC-15: If the adopter scans while a creator creates a WAL, the adopter does not adopt or
   delete that WAL before the creator holds its lock, and the creator does not freeze its worker
   while it waits for the lock.
+- [ ] AC-16: If an adoption fails, no other adopter takes that WAL, and the adopter tries it
+  again only after a pause that grows with each failure. The adopter's main WAL keeps every
+  record that other fibers wrote during the failed attempt.
+
+AC-12 is retired. It required a process to check that a WAL still exists after it locks the WAL.
+That case is now a non-goal.
 
 ## Tasks
 
-- [ ] 01 — Unfinished records are removed before a merge: a process that takes over a WAL cuts
+- [ ] [01 — Unfinished records are removed before a merge](tasks/01-cut-unfinished-records.md): a process that takes over a WAL cuts
   it back to its last complete record before its first append, and boot recovery copies only
   complete records. Leaves task 02 a safe way to take over and copy WALs.
 - [ ] 02 — Running workers adopt orphan WALs on a timer, schedule their tasks, and delete the
-  source after the copy is durable. After a process locks a WAL, it checks that the file still
-  exists, and the retry warning changes. Leaves tasks from out-of-server processes running
-  without a restart.
+  source after the copy is durable. The retry warning changes. Leaves tasks from out-of-server
+  processes running without a restart.
 - [ ] 03 — Bug: the adopter can adopt and delete a new WAL before its creator locks it. The
   creator takes the lock without blocking and never writes to a deleted WAL. Leaves no window in
   which the adopter takes a WAL that its creator is about to use.
