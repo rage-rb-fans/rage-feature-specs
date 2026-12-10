@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # ADR-001: Discover orphan WALs by a periodic scan in running workers

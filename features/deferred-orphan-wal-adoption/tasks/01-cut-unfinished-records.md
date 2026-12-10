@@ -1,5 +1,5 @@
 ---
-status: draft
+status: ready-for-development
 ---
 
 # Remove unfinished records before a merge
@@ -93,7 +93,8 @@ end
 ```
 
 The bodies do not change. The two `@param storage` texts now say "an open WAL or dead-task
-file", because both storages pass their files. `DeadTasksStorage` and `TasksStorage` both
+file", because both storages pass their files. The `repair_torn_tail` text adds "opened for
+reading and writing", because `File#truncate` needs a writable file. `DeadTasksStorage` and `TasksStorage` both
 `include` the module. The `DeadTasksStorage` call sites in
 `add` and `with_snapshot` stay as they are. `DeadTasksStorage::TAIL_SCAN_CHUNK_SIZE` still
 resolves through the include.
@@ -173,6 +174,8 @@ change.
 - [ ] TC-02 (core, AC-14, AC-03) When boot recovery copies a WAL that ends with an unfinished
   record, the main WAL gets only that WAL's complete records, and replay finds every task from
   the main WAL and from each copied WAL, also the first task of the WAL copied after it.
+- [ ] TC-03 (edge) If another process holds a WAL that ends with an unfinished record, creating
+  the backend does not change that WAL.
 
 ## Verification
 
@@ -183,6 +186,8 @@ change.
     ends with an unfinished record. One `#pending_tasks` call copies and replays. Do not call
     it twice: a second call copies the recovered WALs again, because `@recovered_storages` is
     never cleared.
+  - TC-03: one WAL with a complete record and an unfinished record, locked by a second open
+    file description of the test, which conflicts like another process.
 - The `#add_dead_task` torn-tail examples stay unchanged and must pass. They cover the moved
   scan.
 - Commands:
@@ -193,6 +198,12 @@ change.
   bundle exec yardoc --fail-on-warning   # final stage
   ```
 
+**Notes**
+
+- Core tests: approved 2026-12-08 for TC-01, TC-02.
+- Edge tests: done 2026-12-08.
+- Reviewed: 2026-12-09.
+
 ## Result
 
-- Implementation PR:
+- Implementation PR: https://github.com/rage-rb/rage/pull/423

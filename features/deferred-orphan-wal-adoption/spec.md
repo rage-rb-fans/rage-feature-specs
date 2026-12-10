@@ -108,10 +108,11 @@ Each constraint below rules out a class of solutions.
   the same, and this feature does not limit it.
 - **The worker's storage state stays correct.** The immediate and delayed task counts include
   the adopted tasks. Adoption does not raise the size limit. If the copy takes the WAL over the
-  limit, the WAL rotates as usual. Rotation does not start while an adoption runs, and an
-  adoption does not start while a rotation runs. The adopter counts the adopted tasks only after
-  the copy is durable, so a failed attempt does not change the counts. Without correct counts,
-  the WAL never rotates and grows without limit.
+  limit, the WAL rotates as usual. Rotation does not start while an adoption runs. An adoption
+  may start while a rotation runs, because the rotation puts the new WAL in place first. The
+  rotation may then raise the size limit. The adopter counts the adopted tasks only after the
+  copy is durable, so a failed attempt does not change the counts. Without correct counts, the
+  WAL never rotates and grows without limit.
 - **Requests keep running during adoption.** The timer callback runs on the root fiber, so the
   adoption work runs in a scheduled fiber and rescues its own errors. The copy reads in bounded
   chunks and yields between batches.
@@ -203,18 +204,19 @@ That case is now a non-goal.
 - [ ] [01 — Unfinished records are removed before a merge](tasks/01-cut-unfinished-records.md): a process that takes over a WAL cuts
   it back to its last complete record before its first append, and boot recovery copies only
   complete records. Leaves task 02 a safe way to take over and copy WALs.
-- [ ] 02 — Running workers adopt orphan WALs on a timer, schedule their tasks, and delete the
+- [ ] [02 — Running workers adopt orphan WALs](tasks/02-adopt-orphan-wals.md) on a timer, schedule their tasks, and delete the
   source after the copy is durable. The retry warning changes. Leaves tasks from out-of-server
   processes running without a restart.
 - [ ] 03 — Bug: the adopter can adopt and delete a new WAL before its creator locks it. The
   creator takes the lock without blocking and never writes to a deleted WAL. Leaves no window in
   which the adopter takes a WAL that its creator is about to use.
 
-Build task 01 before task 02, and task 03 right after task 02.
+Build task 01 before task 02, and task 03 right after task 02. All three tasks ship in one PR.
 
 ## Decisions
 
 - [ADR-001 — Discover orphan WALs by a periodic scan in running workers](adr/001-periodic-scan-in-workers.md)
+- [ADR-002 — One worker scans for orphan WALs](adr/002-one-worker-scans.md)
 
 ## References
 
