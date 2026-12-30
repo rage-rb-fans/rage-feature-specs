@@ -9,7 +9,8 @@ tier: multi
 
 After this feature ships, a task written by a process without a running server runs on a
 running server without a restart. Such processes are a console, IRB, a user's Rake task or
-script, and an out-of-process `DeadTask#retry`.
+script, and an out-of-process `DeadTask#retry`. By default, this works only in development. A
+config option turns it on or off in any environment.
 
 Today these processes only write the task to a WAL file. When the process exits, its WAL stays
 on disk and no process holds it. Workers read such files only at boot, so the task waits until a
@@ -24,6 +25,8 @@ worker starts, usually at the next server restart. After an out-of-process retry
   or a process without a running server.
 - **Orphan WAL** — a WAL that no process holds the lock on. Only the lock decides this, not
   whether the writer process is still alive.
+- **Orphaned task** — a task that is stored only in an orphan WAL, so no process is going to run
+  it. The config key and its docs use this word, because users know tasks, not WALs.
 - **Unfinished record** — the bytes after the last newline of a WAL, left by a write that
   stopped halfway. A record is complete when it ends with a newline, also when its CRC is
   wrong.
@@ -53,8 +56,21 @@ worker starts, usually at the next server restart. After an out-of-process retry
 ## Proposed behavior
 
 A running worker looks for orphan WALs on a timer and adopts each one it can lock. The tasks
-then run like tasks recovered at boot. No public API changes.
+then run like tasks recovered at boot.
 The scan interval is a constant, not a config key. Task 02's design chooses its value.
+
+The config key `config.deferred.adopt_orphaned_tasks` turns adoption on or off. If the app does
+not set it, adoption is on in development and off in every other environment. The option controls
+only the scan in running workers. Boot recovery works the same with both values, so with adoption
+off, a task from an out-of-server process waits until a worker starts, as it does today. The
+option is the only public API change.
+
+In development, app classes load only when they are used, so a server can run without
+`Rage::Deferred`, and then no scan runs. Today Rage loads `Rage::Deferred` at boot in development
+if the app sets `config.deferred.backend` or `config.deferred.backpressure`, or if the default
+storage directory already has a deferred file. Turning adoption on in the config does the same
+in every environment, so the scan starts with the server. If the app relies on the default, one
+gap stays (see Non-goals).
 
 A process without a running server works as it does today. It can take over orphan WALs, and it
 holds its WAL until it exits. The operating system then frees the lock, also after a crash. So a
@@ -65,7 +81,8 @@ this feature. It would need a way to reuse the released file, or a loop of 10,00
 
 Existing code changes in three places:
 
-- The warning after an out-of-process retry no longer says that a server restart is required.
+- When adoption is on, the warning after an out-of-process retry no longer says that a server
+  restart is required. When adoption is off, the warning stays as it is today.
 - A process creates a new WAL first and locks it second. Between the two steps, the file has no
   lock, so another worker's scan can adopt and delete it. The creator closes this gap and never
   writes to a deleted WAL.
@@ -128,15 +145,17 @@ Each constraint below rules out a class of solutions.
 - **Blocking cost stays on rare paths.** Each scan costs one directory listing and one
   non-blocking `flock` per candidate file. Reading the source and the `fsync` of the WAL and its
   directory before the delete block the worker. They happen only when an orphan WAL exists.
-  The Nil backend pays nothing.
+  The Nil backend pays nothing, and neither does a server with adoption off.
 - **Shutdown.** No adoption starts once `Iodine.stopping?` is true. An adoption that shutdown
   cuts off leaves the source file in place, and boot recovery takes it.
 - **One bad task does not stop the others.** A task that fails to load (a removed class, a
   `Marshal` error, `TypeError`) is logged and skipped. The adopter does not copy it into its main
   WAL, and it still deletes the source WAL after copying the other tasks.
-- **The queue decides when work runs.** The backend finds and copies adopted tasks. The queue
-  schedules them. A new backend method is Disk-specific in meaning, so it is optional in the
-  backend contract, and its caller checks `respond_to?`.
+- **The queue decides when work runs, and adoption stays inside the disk backend.** The backend
+  finds and copies adopted tasks. The queue schedules them. A worker starts the backend once, and
+  the backend passes it the tasks from boot recovery and from later adoptions in the same way. So
+  the code outside the disk backend does not know about orphan WALs, the scan interval, or which
+  worker scans, and another backend can find its tasks in its own way.
 
 ## Non-goals
 
@@ -150,8 +169,17 @@ Each constraint below rules out a class of solutions.
   it finds. Their tasks wait until that process exits.
 - Other repairs to pending-task storage: short writes, appends after a failed write, a failed
   timer `fsync`, and the source cleanup in boot recovery and rotation.
-- A new telemetry span, a new public method, or a change to the storage format or version.
+- A new telemetry span, a new public method other than the config option, or a change to the
+  storage format or version.
 - Running tasks when no server is running. They still wait for the next server start.
+- Starting the scan in a development server that has not loaded `Rage::Deferred`, when the app
+  relies on the default. This happens when an app uses deferred tasks for the first time: the
+  server starts with no deferred file in storage, and then a console enqueues a task and exits.
+  The task waits until the server uses `Rage::Deferred` or restarts. After that, storage has a
+  file, so every later boot starts the scan. To close this gap, Rage would have to create a WAL at
+  every development boot, also in apps that never use deferred tasks. In a Rails app, Rage does not
+  check storage at boot, so after every server start the scan begins when the server first uses
+  `Rage::Deferred`.
 - Keeping the tasks of a killed out-of-server process. Such a process has no `fsync` timer, so
   a plain enqueue stays in Ruby's write buffer until the process exits normally. `kill -9` or an
   out-of-memory kill drops it. `DeadTask#retry` flushes the WAL, so a retried task is kept.
@@ -164,7 +192,7 @@ Each constraint below rules out a class of solutions.
 ## Acceptance criteria
 
 - [ ] AC-01: When an out-of-server process enqueues a task or retries a dead task and then exits
-  normally, a running server runs the task without a restart.
+  normally, a running server with adoption on runs the task without a restart.
 - [ ] AC-02: While another process holds a WAL's lock, the adopter does not read, append
   to, or delete that WAL.
 - [ ] AC-03: If the adopter crashes at any step of an adoption, every adopted task is
@@ -181,9 +209,10 @@ Each constraint below rules out a class of solutions.
   runs.
 - [ ] AC-10: After Iodine starts stopping, no adoption starts. An adoption cut off by shutdown
   leaves its source WAL, and the next boot recovers it.
-- [ ] AC-11: After an out-of-process retry, the warning says that a running server can pick up
-  the task after this process exits, instead of "server restart is required". The warning does
-  not promise that the task runs: middleware can suppress the enqueue, and no server may run.
+- [ ] AC-11: After an out-of-process retry with adoption on, the warning says that a running
+  server can pick up the task after this process exits, instead of "server restart is required".
+  The warning does not promise that the task runs: middleware can suppress the enqueue, and no
+  server may run.
 - [ ] AC-13: If a process takes over a WAL that ends with an unfinished record, the record is
   removed before the process appends. The WAL's complete records and every later record stay
   recoverable.
@@ -195,6 +224,15 @@ Each constraint below rules out a class of solutions.
 - [ ] AC-16: If an adoption fails, no other adopter takes that WAL, and the adopter tries it
   again only after a pause that grows with each failure. The adopter's main WAL keeps every
   record that other fibers wrote during the failed attempt.
+- [ ] AC-17: When adoption is off, no worker scans for orphan WALs, and boot recovery still takes
+  them.
+- [ ] AC-18: If the app does not set the option, adoption is on in development and off in every
+  other environment.
+- [ ] AC-19: If the app sets the option, its value applies in every environment.
+- [ ] AC-20: After an out-of-process retry with adoption off, the warning says that a server
+  restart is required.
+- [ ] AC-21: If the app turns adoption on in its config, a development server starts the scan at
+  boot, even when storage has no deferred file and no app code has used `Rage::Deferred`.
 
 AC-12 is retired. It required a process to check that a WAL still exists after it locks the WAL.
 That case is now a non-goal.
@@ -207,16 +245,21 @@ That case is now a non-goal.
 - [ ] [02 — Running workers adopt orphan WALs](tasks/02-adopt-orphan-wals.md) on a timer, schedule their tasks, and delete the
   source after the copy is durable. The retry warning changes. Leaves tasks from out-of-server
   processes running without a restart.
+- [ ] [04 — A config option turns adoption on or off](tasks/04-adoption-config-option.md). By default, adoption is on in development and
+  off in every other environment. When it is off, the retry warning says again that a server
+  restart is required. When the app turns it on, a development server loads `Rage::Deferred` at
+  boot. Leaves each app a choice for each environment.
 - [ ] 03 — Bug: the adopter can adopt and delete a new WAL before its creator locks it. The
   creator takes the lock without blocking and never writes to a deleted WAL. Leaves no window in
   which the adopter takes a WAL that its creator is about to use.
 
-Build task 01 before task 02, and task 03 right after task 02. All three tasks ship in one PR.
+Build the tasks in the order of this list: 01, 02, 04, 03. All four tasks ship in one PR.
 
 ## Decisions
 
 - [ADR-001 — Discover orphan WALs by a periodic scan in running workers](adr/001-periodic-scan-in-workers.md)
 - [ADR-002 — One worker scans for orphan WALs](adr/002-one-worker-scans.md)
+- [ADR-003 — A separate config key turns adoption on or off](adr/003-separate-config-key.md)
 
 ## References
 
